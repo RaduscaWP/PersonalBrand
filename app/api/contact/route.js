@@ -7,13 +7,22 @@ import {
 import { heroServiceDomains, heroServices } from '@/data/heroServices';
 import { services } from '@/data/services';
 import { SITE_URL } from '@/lib/site';
+import { saveUndelivered } from '@/lib/undeliveredRequests';
 
 export const runtime = 'nodejs';
 
 const CONTACT_TO_EMAIL = process.env.CONTACT_TO_EMAIL || 'grozavradustefan@gmail.com';
-const CONTACT_FROM_EMAIL = process.env.CONTACT_FROM_EMAIL || 'onboarding@resend.dev';
+const TEST_SENDER = 'onboarding@resend.dev';
+const configuredSender = (process.env.CONTACT_FROM_EMAIL || '').trim();
+// Resend's test address only reaches the Resend account owner, so it is never the main sender.
+const CONTACT_FROM_EMAIL = configuredSender && configuredSender.toLowerCase() !== TEST_SENDER
+  ? configuredSender
+  : 'hello@radusca.dev';
 const CONTACT_FROM_NAME = process.env.CONTACT_FROM_NAME || 'Radu Portfolio';
-const CONTACT_FROM = `${CONTACT_FROM_NAME} <${CONTACT_FROM_EMAIL}>`;
+const SEND_TIMEOUT_MS = 10_000;
+// Resend's free plan allows 100 emails a day. A cap on confirmations keeps a flood of
+// fake requests from using up the emails to the owner.
+const CONFIRMATIONS_PER_DAY = 20;
 const RATE_LIMIT_MAX = Math.max(1, Number(process.env.CONTACT_RATE_LIMIT_MAX) || 5);
 const RATE_LIMIT_WINDOW_SECONDS = Math.max(30, Number(process.env.CONTACT_RATE_LIMIT_WINDOW_SECONDS) || 3600);
 const MAX_BODY_LENGTH = 8000;
@@ -201,9 +210,9 @@ function hashRateLimitKey(key) {
   return createHash('sha256').update(key).digest('hex');
 }
 
-function checkMemoryRateLimit(key) {
+function checkMemoryRateLimit(key, max = RATE_LIMIT_MAX, windowSeconds = RATE_LIMIT_WINDOW_SECONDS) {
   const now = Date.now();
-  const windowMs = RATE_LIMIT_WINDOW_SECONDS * 1000;
+  const windowMs = windowSeconds * 1000;
   const existing = store.get(key);
 
   if (!existing || existing.resetAt <= now) {
@@ -213,7 +222,7 @@ function checkMemoryRateLimit(key) {
 
   existing.count += 1;
 
-  if (existing.count > RATE_LIMIT_MAX) {
+  if (existing.count > max) {
     return {
       limited: true,
       retryAfter: Math.ceil((existing.resetAt - now) / 1000),
@@ -239,6 +248,7 @@ async function checkDurableRateLimit(key) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(['EVAL', script, 1, redisKey, String(RATE_LIMIT_WINDOW_SECONDS)]),
+    signal: AbortSignal.timeout(3_000),
   });
 
   if (!response.ok) {
@@ -278,53 +288,37 @@ function pruneRateStore() {
   }
 }
 
-function isSandboxSender() {
-  return CONTACT_FROM_EMAIL.toLowerCase() === 'onboarding@resend.dev';
+function formatSender(address) {
+  return `${CONTACT_FROM_NAME} <${address}>`;
 }
 
-function sameEmail(left, right) {
-  return String(left || '').trim().toLowerCase() === String(right || '').trim().toLowerCase();
-}
+// Returns null when Resend accepted the message, otherwise the reason it did not.
+async function sendEmail(message) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, SEND_TIMEOUT_MS, { error: new Error('Resend did not answer in time') });
+  });
 
-function isSandboxRecipientError(error) {
-  const message = String(error?.message || error?.name || '').toLowerCase();
-  return message.includes('resend.dev') || message.includes('verify a domain') || message.includes('testing emails');
-}
-
-function getResendDeliveryIssue(error) {
-  const name = String(error?.name || '').toLowerCase();
-  const message = String(error?.message || '').toLowerCase();
-
-  if (name.includes('api_key') || message.includes('api key')) {
-    return {
-      code: 'RESEND_API_KEY_INVALID',
-      error: 'Email API key is missing or invalid. Check RESEND_API_KEY in the deployment environment.',
-    };
+  try {
+    const resend = new Resend(process.env.RESEND_API_KEY);
+    const { error } = await Promise.race([resend.emails.send(message), timeout]);
+    return error || null;
+  } catch (error) {
+    return error;
+  } finally {
+    clearTimeout(timer);
   }
-
-  if (
-    isSandboxRecipientError(error) ||
-    name === 'invalid_from_address' ||
-    message.includes('own email address') ||
-    message.includes('from address') ||
-    message.includes('sender')
-  ) {
-    return {
-      code: 'RESEND_SENDER_NOT_VERIFIED',
-      error:
-        'Resend sender is still in testing mode. Verify a sender domain and set CONTACT_FROM_EMAIL to that domain, or send sandbox tests only to the Resend account email.',
-    };
-  }
-
-  return null;
 }
 
-function emailDeliveryIssueResponse(label, error) {
-  const issue = getResendDeliveryIssue(error);
-  if (!issue) return null;
-
-  logServerError(label, error);
-  return Response.json(issue, { status: 503 });
+// Resend's test address still reaches the account owner when the site's own domain is
+// refused, so it is the second try.
+async function notifyOwner(message) {
+  for (const sender of [CONTACT_FROM_EMAIL, TEST_SENDER]) {
+    const error = await sendEmail({ ...message, from: formatSender(sender) });
+    if (!error) return true;
+    logServerError(`Owner notification refused from ${sender}`, error);
+  }
+  return false;
 }
 
 function isBodyTooLarge(req) {
@@ -335,7 +329,9 @@ function isBodyTooLarge(req) {
 function logServerError(label, error) {
   console.error(label, {
     name: String(error?.name || 'Error').slice(0, 80),
-    message: String(error?.message || 'Unknown server error').slice(0, 180),
+    message: String(error?.message || 'Unknown server error')
+      .replace(/[^\s@(<]+@[^\s@)>]+/g, '[email]')
+      .slice(0, 180),
   });
 }
 
@@ -391,7 +387,7 @@ export async function POST(req) {
 
     pruneRateStore();
     const ipLimit = await checkRateLimit(`ip:${getClientIp(req)}`);
-    const emailLimit = await checkRateLimit(`email:${normalized.value.email}`);
+    const emailLimit = await checkRateLimit(`email:${normalized.value.email.replace(/\+[^@]*@/, '@')}`);
     if (ipLimit.limited || emailLimit.limited) {
       return Response.json(
         { error: 'Too many requests. Please try again later.' },
@@ -401,13 +397,6 @@ export async function POST(req) {
             'Retry-After': String(ipLimit.retryAfter || emailLimit.retryAfter || RATE_LIMIT_WINDOW_SECONDS),
           },
         }
-      );
-    }
-
-    if (!process.env.RESEND_API_KEY) {
-      return Response.json(
-        { error: 'Email delivery is temporarily unavailable.' },
-        { status: 503 }
       );
     }
 
@@ -421,77 +410,65 @@ export async function POST(req) {
       siteUrl: SITE_URL,
     };
 
-    const resend = new Resend(process.env.RESEND_API_KEY);
     const ownerEmail = buildOwnerNotificationEmail(request);
-    const clientEmail = buildClientConfirmationEmail(request);
     const service = cleanSubject(request.projectType);
 
-    const ownerNotification = await resend.emails.send({
-        from: CONTACT_FROM,
-        to: CONTACT_TO_EMAIL,
-        reply_to: request.email,
-        subject: `New portfolio request: ${service} - ${reference}`,
-        html: ownerEmail.html,
-        text: ownerEmail.text,
-        tags: [
-          { name: 'type', value: 'owner_notification' },
-          { name: 'source', value: request.source },
-          { name: 'reference', value: reference },
-        ],
-      });
+    const ownerDelivered = await notifyOwner({
+      to: CONTACT_TO_EMAIL,
+      reply_to: request.email,
+      subject: `New portfolio request: ${service} - ${reference}`,
+      html: ownerEmail.html,
+      text: ownerEmail.text,
+      tags: [
+        { name: 'type', value: 'owner_notification' },
+        { name: 'source', value: request.source },
+        { name: 'reference', value: reference },
+      ],
+    });
 
-    if (ownerNotification.error) {
-      const response = emailDeliveryIssueResponse('Owner email delivery unavailable', ownerNotification.error);
-      if (response) return response;
-      throw new Error(ownerNotification.error.message || 'Failed to send owner notification');
+    if (!ownerDelivered) {
+      const saved = await saveUndelivered({ reference, submittedAt, ...normalized.value });
+      console.error('Contact request not emailed:', { reference, saved });
+      return Response.json(
+        {
+          error: saved
+            ? `Your request is saved, but I could not confirm that the email reached me. If it is urgent, write to me at ${CONTACT_TO_EMAIL}. Reference: ${reference}.`
+            : `Your request could not be sent right now. Please try again in a few minutes or write to me at ${CONTACT_TO_EMAIL}.`,
+        },
+        { status: 503 }
+      );
     }
 
-    let clientDelivered = false;
-    let warning;
+    const clientEmail = buildClientConfirmationEmail(request);
+    const confirmations = checkMemoryRateLimit('confirmations', CONFIRMATIONS_PER_DAY, 24 * 60 * 60);
+    const clientError = confirmations.limited ? new Error('Daily cap on confirmations reached') : await sendEmail({
+      from: formatSender(CONTACT_FROM_EMAIL),
+      to: request.email,
+      reply_to: CONTACT_TO_EMAIL,
+      subject: `Request received - ${reference}`,
+      html: clientEmail.html,
+      text: clientEmail.text,
+      tags: [
+        { name: 'type', value: 'client_confirmation' },
+        { name: 'source', value: request.source },
+        { name: 'reference', value: reference },
+      ],
+    });
 
-    if (isSandboxSender() && !sameEmail(request.email, CONTACT_TO_EMAIL)) {
-      warning = 'Client confirmation skipped until a verified sender domain is configured.';
-    } else {
-      const clientConfirmation = await resend.emails.send({
-          from: CONTACT_FROM,
-          to: request.email,
-          reply_to: CONTACT_TO_EMAIL,
-          subject: `Request received - ${reference}`,
-          html: clientEmail.html,
-          text: clientEmail.text,
-          tags: [
-            { name: 'type', value: 'client_confirmation' },
-            { name: 'source', value: request.source },
-            { name: 'reference', value: reference },
-          ],
-        });
-
-      if (clientConfirmation.error) {
-        if (isSandboxRecipientError(clientConfirmation.error)) {
-          warning = 'Client confirmation skipped until a verified sender domain is configured.';
-        } else {
-          logServerError(
-            'Client confirmation failed after the owner notification was delivered',
-            clientConfirmation.error
-          );
-          warning = 'Your request was received, but the confirmation email could not be delivered.';
-        }
-      } else {
-        clientDelivered = true;
-      }
+    if (clientError) {
+      logServerError(`Client confirmation failed for ${reference}, owner notification was delivered`, clientError);
     }
 
     return Response.json({
       success: true,
       reference,
       ownerDelivered: true,
-      clientDelivered,
-      ...(warning ? { warning } : {}),
+      clientDelivered: !clientError,
+      ...(clientError
+        ? { warning: 'Your request was received, but the confirmation email could not be delivered.' }
+        : {}),
     });
   } catch (err) {
-    const response = emailDeliveryIssueResponse('Contact email delivery unavailable', err);
-    if (response) return response;
-
     logServerError('Contact email delivery failed', err);
     return Response.json({ error: 'Failed to send' }, { status: 500 });
   }

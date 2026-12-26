@@ -157,6 +157,12 @@
   }
 }
 
+.note {
+  color: var(--text-soft-dark);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
 .success,
 .error {
   padding: 0.9rem 1rem;

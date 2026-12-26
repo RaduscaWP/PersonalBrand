@@ -47,7 +47,7 @@ function validateForm(form) {
   return nextErrors;
 }
 
-export default function ContactForm() {
+export default function ContactForm({ savesFailedRequests = false }) {
   const params = useSearchParams();
   const summaryRef = useRef(null);
   const submittingRef = useRef(false);
@@ -164,7 +164,15 @@ export default function ContactForm() {
         return;
       }
 
-      setReference(payload?.reference || '');
+      if (!payload?.reference) {
+        setErrorMessage('Your request was not sent. Please email me directly.');
+        setStatus('error');
+        trackEvent('contact_form_submit_failure', { status: 'ignored' });
+        submittingRef.current = false;
+        return;
+      }
+
+      setReference(payload.reference);
       setStatus('sent');
       trackEvent('contact_form_submit_success', { service: form.projectType });
     } catch {
@@ -324,6 +332,12 @@ export default function ContactForm() {
       <button className={styles.submit} type="submit" disabled={locked}>
         {status === 'sending' ? 'Sending...' : status === 'sent' ? 'Request sent' : <>Send request <Send size={15} /></>}
       </button>
+
+      {savesFailedRequests ? (
+        <p className={styles.note}>
+          If the email to me fails, a private copy of your request is kept for about 30 days so I can still answer it.
+        </p>
+      ) : null}
 
       {status === 'sent' ? (
         <p className={styles.success} role="status" tabIndex={-1}>

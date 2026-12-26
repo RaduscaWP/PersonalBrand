@@ -3,6 +3,7 @@ import { Clock, Github, Instagram, Mail, MapPin } from 'lucide-react';
 import SectionReveal from '@/components/SectionReveal/SectionReveal';
 import ContactForm from '@/components/ContactForm/ContactForm';
 import { createMetadata } from '@/lib/metadata';
+import { canSaveRequests } from '@/lib/undeliveredRequests';
 import styles from './contact.module.scss';
 
 export const metadata = createMetadata({
@@ -81,7 +82,7 @@ export default function ContactPage() {
               </div>
 
               <Suspense fallback={<div className={styles.formFallback}>Loading form...</div>}>
-                <ContactForm />
+                <ContactForm savesFailedRequests={canSaveRequests()} />
               </Suspense>
             </div>
           </div>

@@ -11,9 +11,7 @@
 //   CONTACT_RATE_LIMIT_MAX  must match the dev server value (default 5)
 //
 // NOTE: the valid-request cases send REAL emails via Resend to the account-owner
-// inbox. That is intentional while the project is still on the Resend sandbox
-// sender (onboarding@resend.dev) - it proves the full owner + client delivery
-// path. See RESEND-SETUP.md to go live on radusca.dev.
+// inbox. That proves the full owner + client delivery path. See RESEND-SETUP.md.
 
 const BASE = process.argv[2] || process.env.SMOKE_BASE_URL || 'http://localhost:3000';
 const ENDPOINT = `${BASE}/api/contact`;
@@ -129,8 +127,8 @@ async function main() {
   }
 
   // e1) Valid request (owner email) -> 200, reference, owner + client delivered.
-  //     This is the real end-to-end proof: sandbox allows delivery to the owner
-  //     inbox, so BOTH the owner notification and client confirmation arrive.
+  //     This is the real end-to-end proof: BOTH the owner notification and the
+  //     client confirmation arrive in the owner inbox.
   let realReference = null;
   {
     const { status, json } = await post({
@@ -148,16 +146,16 @@ async function main() {
     );
   }
 
-  // e2) Valid request (non-owner client email) -> 200, owner delivered, client
-  //     confirmation skipped with a documented sandbox warning.
+  // e2) Valid request whose confirmation Resend refuses (example.com is not a real
+  //     inbox) -> 200, owner delivered, warning about the confirmation.
   {
     const { status, json } = await post({
       ...validBase,
       email: 'real-client@example.com',
-      description: 'E2E smoke: non-owner client (sandbox should skip client confirmation).',
+      description: 'E2E smoke: the client confirmation should be refused.',
     });
     record(
-      'e2) Valid (non-owner email) -> 200, owner delivered, client warning (sandbox)',
+      'e2) Valid (refused client address) -> 200, owner delivered, client warning',
       status === 200 && json?.success === true
         && REFERENCE_RE.test(json?.reference || '')
         && json?.ownerDelivered === true && json?.clientDelivered === false
