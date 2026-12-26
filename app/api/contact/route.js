@@ -1,17 +1,18 @@
 import { createHash, randomBytes } from 'crypto';
-import { Resend } from 'resend';
+import { after } from 'next/server';
 import {
   buildClientConfirmationEmail,
   buildOwnerNotificationEmail,
 } from '@/lib/contactEmails';
 import { heroServiceDomains, heroServices } from '@/data/heroServices';
 import { services } from '@/data/services';
-import { SITE_URL } from '@/lib/site';
+import { sendEmail } from '@/lib/sendEmail';
+import { CONTACT_TO_EMAIL, SITE_URL } from '@/lib/site';
+import { describeReason, sendAlert } from '@/lib/siteAlerts';
 import { saveUndelivered } from '@/lib/undeliveredRequests';
 
 export const runtime = 'nodejs';
 
-const CONTACT_TO_EMAIL = process.env.CONTACT_TO_EMAIL || 'grozavradustefan@gmail.com';
 const TEST_SENDER = 'onboarding@resend.dev';
 const configuredSender = (process.env.CONTACT_FROM_EMAIL || '').trim();
 // Resend's test address only reaches the Resend account owner, so it is never the main sender.
@@ -19,7 +20,6 @@ const CONTACT_FROM_EMAIL = configuredSender && configuredSender.toLowerCase() !=
   ? configuredSender
   : 'hello@radusca.dev';
 const CONTACT_FROM_NAME = process.env.CONTACT_FROM_NAME || 'Radu Portfolio';
-const SEND_TIMEOUT_MS = 10_000;
 // Resend's free plan allows 100 emails a day. A cap on confirmations keeps a flood of
 // fake requests from using up the emails to the owner.
 const CONFIRMATIONS_PER_DAY = 20;
@@ -76,7 +76,8 @@ const store = globalThis.__portfolioContactRateStore || new Map();
 globalThis.__portfolioContactRateStore = store;
 
 function cleanText(value, maxLength) {
-  return String(value ?? '')
+  // The form only sends plain values. An object here comes from a hand-made request.
+  return String((typeof value === 'object' ? '' : value) ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .trim()
@@ -292,33 +293,22 @@ function formatSender(address) {
   return `${CONTACT_FROM_NAME} <${address}>`;
 }
 
-// Returns null when Resend accepted the message, otherwise the reason it did not.
-async function sendEmail(message) {
-  let timer;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(resolve, SEND_TIMEOUT_MS, { error: new Error('Resend did not answer in time') });
-  });
-
-  try {
-    const resend = new Resend(process.env.RESEND_API_KEY);
-    const { error } = await Promise.race([resend.emails.send(message), timeout]);
-    return error || null;
-  } catch (error) {
-    return error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 // Resend's test address still reaches the account owner when the site's own domain is
-// refused, so it is the second try.
+// refused, so it is the second try. `refusal` is why the first one failed.
 async function notifyOwner(message) {
+  let refusal = null;
   for (const sender of [CONTACT_FROM_EMAIL, TEST_SENDER]) {
     const error = await sendEmail({ ...message, from: formatSender(sender) });
-    if (!error) return true;
+    if (!error) return { delivered: true, refusal };
     logServerError(`Owner notification refused from ${sender}`, error);
+    refusal ||= error;
   }
-  return false;
+  return { delivered: false, refusal };
+}
+
+// Runs after the response, so the visitor never waits for it.
+function alertOwner(kind, subject, lines, reason) {
+  after(() => sendAlert({ kind, subject, lines: [...lines, describeReason(reason)] }));
 }
 
 function isBodyTooLarge(req) {
@@ -331,6 +321,7 @@ function logServerError(label, error) {
     name: String(error?.name || 'Error').slice(0, 80),
     message: String(error?.message || 'Unknown server error')
       .replace(/[^\s@(<]+@[^\s@)>]+/g, '[email]')
+      .replace(/\bre_\w+/g, '[key]')
       .slice(0, 180),
   });
 }
@@ -413,7 +404,7 @@ export async function POST(req) {
     const ownerEmail = buildOwnerNotificationEmail(request);
     const service = cleanSubject(request.projectType);
 
-    const ownerDelivered = await notifyOwner({
+    const owner = await notifyOwner({
       to: CONTACT_TO_EMAIL,
       reply_to: request.email,
       subject: `New portfolio request: ${service} - ${reference}`,
@@ -426,9 +417,21 @@ export async function POST(req) {
       ],
     });
 
-    if (!ownerDelivered) {
+    if (!owner.delivered) {
       const saved = await saveUndelivered({ reference, submittedAt, ...normalized.value });
       console.error('Contact request not emailed:', { reference, saved });
+      if (saved) {
+        alertOwner('request-saved', `Cerere netrimisă: ${reference}`, [
+          'Resend n-a confirmat e-mailul cu cererea, deci s-ar putea să n-o ai în Gmail.',
+          'E salvată circa 30 de zile: Vercel > personal-brand > Storage > Browser, folderul undelivered.',
+          'Citește-le pe toate de acolo, pot fi mai multe.',
+        ], owner.refusal);
+      } else {
+        alertOwner('request-lost', `Cerere netrimisă și nesalvată: ${reference}`, [
+          'Resend n-a confirmat e-mailul cu cererea, iar salvarea în Vercel Blob n-a mers.',
+          'Caută erorile din ultima oră în Resend > Logs, pot fi mai multe cereri. Ce nu e acolo nu se mai poate recupera.',
+        ], owner.refusal);
+      }
       return Response.json(
         {
           error: saved
@@ -458,6 +461,23 @@ export async function POST(req) {
     if (clientError) {
       logServerError(`Client confirmation failed for ${reference}, owner notification was delivered`, clientError);
     }
+    if (confirmations.limited) {
+      after(() => sendAlert({
+        kind: 'confirmation-cap',
+        subject: `Limita de ${CONFIRMATIONS_PER_DAY} de confirmări pe zi e atinsă`,
+        lines: ['Cererile ajung la tine, dar clienții nu mai primesc confirmarea. Vezi dacă cineva abuzează de formular.'],
+      }));
+    }
+    if (owner.refusal) {
+      alertOwner('sender', `Adresa ${CONTACT_FROM_EMAIL} n-a mers: ${reference}`, [
+        `Cererea a plecat spre tine de pe ${TEST_SENDER}.`,
+        clientError ? 'Clientul n-a primit confirmarea.' : 'Confirmarea către client a plecat.',
+      ], owner.refusal);
+    } else if (clientError && !confirmations.limited) {
+      alertOwner('confirmation', `Clientul n-a primit confirmarea: ${reference}`, [
+        'E-mailul cu cererea a plecat spre tine. A picat doar confirmarea către client.',
+      ], clientError);
+    }
 
     return Response.json({
       success: true,
@@ -470,6 +490,10 @@ export async function POST(req) {
     });
   } catch (err) {
     logServerError('Contact email delivery failed', err);
+    alertOwner('crash', 'Formularul a dat eroare', [
+      'Codul din /api/contact s-a oprit cu o eroare, iar cererea clientului poate fi pierdută.',
+      'Detalii: Vercel > personal-brand > Logs.',
+    ], err);
     return Response.json({ error: 'Failed to send' }, { status: 500 });
   }
 }
